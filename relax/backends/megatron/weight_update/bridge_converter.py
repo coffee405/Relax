@@ -679,26 +679,11 @@ class BridgeConverter:
                 named_tensors.append((hf_name + "_packed", tensor.view(torch.uint8)))
         return named_tensors
 
-    def iter_ple_shards(
-        self,
-        name: str,
-        local_rows: torch.Tensor | None,
-        *,
-        all_pp_stages: bool = False,
-    ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Export a TP-sharded Qwen4Exp PLE table one HF shard at a time.
-
-        The Bridge mapping owns the TP all-reduce for each shard. All TP ranks
-        must consume this iterator in the same order.
-        """
+    def _resolve_ple_mapping(self, name: str):
         self.init_tasks()
         global_name, task = self._lookup_task(_normalize_global_name(name))
-        if task is None:
-            # Non-owning PP ranks receive the TP-local rows from Relax's
-            # broadcast, but have no local Bridge task for the PLE layer.
-            global_name, mapping = self._lookup_mapping(global_name)
-        else:
-            mapping = task.mapping
+        # Non-owning PP ranks receive local rows from Relax's broadcast without a local task.
+        mapping = task.mapping if task is not None else self._lookup_mapping(global_name)[1]
         # Qwen4Exp lives in MindSpeed-Bridge on the NPU stack; do not import the
         # GPU-side Megatron-Bridge class.  The PLE mapping protocol is small:
         # ``megatron_to_hf`` performs the lazy per-shard assembly; ``num_shards``
@@ -712,6 +697,27 @@ class BridgeConverter:
             and hasattr(mapping, "pp_group")
         ):
             raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name} (mapping={type(mapping).__name__})")
+        return task, mapping
+
+    def ple_shard_count(self, name: str) -> int:
+        """Return the number of HF shards for a Qwen4Exp PLE table without
+        allocating tensors."""
+        _, mapping = self._resolve_ple_mapping(name)
+        return int(mapping.num_shards)
+
+    def iter_ple_shards(
+        self,
+        name: str,
+        local_rows: torch.Tensor | None,
+        *,
+        all_pp_stages: bool = False,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Export a TP-sharded Qwen4Exp PLE table one HF shard at a time.
+
+        The Bridge mapping owns the TP all-reduce for each shard. All TP ranks
+        must consume this iterator in the same order.
+        """
+        task, mapping = self._resolve_ple_mapping(name)
 
         # The host mapping broadcasts bounded row windows from the PP owner.
         # Stage-local DCS and pre-broadcast device inputs already have their TP rows.
